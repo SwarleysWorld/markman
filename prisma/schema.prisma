@@ -1,0 +1,234 @@
+// Prisma schema for Markman
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------
+// Auth (better-auth + admin plugin — same library Patent Horizon uses,
+// but this is a fully separate database: no shared users/sessions/data
+// between the two products).
+// ---------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          String    @default("user")
+  banned        Boolean?  @default(false)
+  banReason     String?
+  banExpires    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  sessions Session[]
+  accounts Account[]
+
+  analyses           Analysis[]
+  creditLedgerEntries CreditLedgerEntry[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  impersonatedBy String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  userId                String
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@map("verification")
+}
+
+// ---------------------------------------------------------------------
+// Product data
+// ---------------------------------------------------------------------
+
+// Which public source a fetched patent's text came from. GOOGLE_PATENTS is
+// the only automated source today (see src/lib/patents/fetch.ts — chosen
+// over PatentsView/USPTO ODP because both require a registered API key and
+// PatentsView's claims-text beta endpoint currently only covers 2023
+// filings, neither of which is workable for arbitrary patent numbers in an
+// MVP). PASTED covers anything a user supplied directly (non-US patents,
+// applications, or fallback when the fetch/parse fails).
+enum PatentSource {
+  GOOGLE_PATENTS
+  PASTED
+}
+
+// A cache of fetched-or-pasted patent text, keyed by (source, patentNumber)
+// so re-analyzing the same patent doesn't re-fetch it. This caches the
+// *source text* only — every Claude analysis of it is still a fresh,
+// separate, billed run (see Analysis below); nothing about the analysis
+// itself is cached or reused across users.
+model Patent {
+  id            String       @id @default(cuid())
+  source        PatentSource
+  patentNumber  String
+  title         String?
+  claimsText    String
+  descriptionText String?
+  assignee      String?
+  filingDate    DateTime?
+  grantDate     DateTime?
+  rawMetadata   Json?
+  createdAt     DateTime     @default(now())
+
+  // Cache of the Patent Horizon Pharma internal lookup (see
+  // src/lib/enrichment/patentHorizonLookup.ts) — null matches array means
+  // "checked, not found there" (the common case), distinct from
+  // phEnrichmentCheckedAt being null ("never checked yet"). Fetched once
+  // alongside the claims text above, never re-checked on every analysis.
+  phEnrichment          Json?
+  phEnrichmentCheckedAt DateTime?
+
+  @@unique([source, patentNumber])
+}
+
+enum AnalysisMode {
+  SINGLE_PATENT
+  COMPARISON
+  PATENT_VS_PRODUCT
+}
+
+enum AnalysisStatus {
+  PENDING
+  COMPLETE
+  FAILED
+  DECLINED
+}
+
+// One row per triage run. This is both the billing record and what powers
+// "revisit this analysis later" — see src/lib/billing and the /history page.
+model Analysis {
+  id       String         @id @default(cuid())
+  userId   String
+  mode     AnalysisMode
+  status   AnalysisStatus @default(PENDING)
+
+  // Inputs actually sent to Claude for this run (patent numbers/titles for
+  // display, plus the accused-product description in PATENT_VS_PRODUCT
+  // mode). See prisma/README or the plan doc for the data-retention caveat
+  // on this field — it is the one genuinely sensitive column here.
+  inputSummary Json
+
+  promptVersion String
+  modelId       String
+
+  // The model's structured response (the {type: "briefing" | "declined", ...}
+  // discriminated union from src/lib/ai/schema.ts).
+  result Json?
+
+  // Stage 1 of the two-stage comparison pipeline (claim-element
+  // extraction) — its own persisted structured output, distinct from
+  // `result` (stage 2), so each step is independently inspectable. Null
+  // for modes/rows that don't run extraction.
+  claimElementBreakdown Json?
+
+  // Patent Horizon Pharma lookup results, keyed by patent identifier —
+  // fetched via plain code (src/lib/enrichment/patentHorizonLookup.ts),
+  // NEVER passed to Claude. Rendered as its own clearly-separate section,
+  // never folded into `result`. Null when no patent in this run matched
+  // anything there (the common, silent case).
+  regulatoryEnrichment Json?
+
+  inputTokens        Int?
+  outputTokens        Int?
+  apiCostUsdCents     Int?
+  priceChargedUsdCents Int?
+
+  errorMessage String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledger CreditLedgerEntry[]
+
+  @@index([userId, createdAt])
+}
+
+enum LedgerEntryType {
+  TOPUP
+  DEBIT
+  REFUND
+}
+
+// Append-only ledger — a user's balance is SUM(amountUsdCents) over their
+// entries, never a mutable counter, so it stays auditable against Stripe.
+model CreditLedgerEntry {
+  id                    String          @id @default(cuid())
+  userId                String
+  type                  LedgerEntryType
+  amountUsdCents        Int
+  stripePaymentIntentId String?         @unique
+  analysisId            String?
+  createdAt             DateTime        @default(now())
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // SetNull (not Cascade): deleting an analysis for privacy reasons must
+  // never erase the billing/audit trail — the ledger entry survives with
+  // analysisId cleared.
+  analysis Analysis? @relation(fields: [analysisId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+}
+
+// Per-mode price charged to the user, in cents. Kept in the database
+// (rather than a hardcoded constant) so pricing can be tuned from
+// /admin/usage without a redeploy.
+model PricingConfig {
+  mode          AnalysisMode @id
+  priceUsdCents Int
+  // Only meaningful for COMPARISON: priceUsdCents covers subject+1
+  // reference (today's pairwise case); each reference beyond the first
+  // adds this amount. Null on SINGLE_PATENT/PATENT_VS_PRODUCT rows.
+  perAdditionalReferenceUsdCents Int?
+  updatedAt                     DateTime @updatedAt
+}
